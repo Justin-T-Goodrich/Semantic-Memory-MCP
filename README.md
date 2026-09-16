@@ -28,9 +28,8 @@ This server gives the model a **searchable scratchpad that survives across sessi
 
 - 🔒 **Local-first** — fully offline. No external API calls, no telemetry.
 - 🧠 **Semantic search** — natural-language queries find *conceptually* similar memories, not just keyword matches.
-- 🏷️ **Tags + filtering** — pre-filter the candidate set by tag before vector search.
-- ⚡ **Fast** — sub-millisecond KNN queries on tens of thousands of memories thanks to `sqlite-vec`.
-- 🪶 **Tiny footprint** — one Python file, one SQLite database, an ~80 MB embedding model.
+- 🏷️ **Tags + filtering** — tag-scoped semantic search, plus chronological listing filtered by tag.
+- 🪶 **Tiny footprint** — one Python file, one SQLite database, and the embedding model's cache (~90 MB for the default MiniLM model).
 - 🔧 **Six tools** — `store`, `query`, `list`, `get`, `delete`, `update_tags`.
 - 🤖 **Drop-in MCP** — works with Claude Code, Claude Desktop, Cursor, and any other MCP client over stdio.
 
@@ -57,23 +56,16 @@ Then wire it up to your client (see [Connecting to a client](#connecting-to-a-cl
 
 ### Claude Code
 
-Add to `~/.claude/settings.json` under `mcpServers`:
+Register the server with the CLI, using the venv's Python so the dependencies resolve:
 
-```json
-{
-  "mcpServers": {
-    "semantic_memory": {
-      "command": "/absolute/path/to/semantic-memory-mcp/.venv/bin/python3",
-      "args": ["/absolute/path/to/semantic-memory-mcp/server.py"],
-      "env": {
-        "SEMANTIC_MEMORY_DB": "/absolute/path/to/data/semantic_memory.db"
-      }
-    }
-  }
-}
+```bash
+claude mcp add semantic_memory --scope user \
+  -e SEMANTIC_MEMORY_DB=/absolute/path/to/data/semantic_memory.db \
+  -- /absolute/path/to/Semantic-Memory-MCP/.venv/bin/python3 \
+     /absolute/path/to/Semantic-Memory-MCP/server.py
 ```
 
-Then restart Claude Code. Run `/mcp` to verify the server connected — you should see six `memory_*` tools.
+Run `/mcp` to verify the server connected — you should see six `memory_*` tools.
 
 ### Claude Desktop
 
@@ -122,7 +114,7 @@ Natural-language semantic search. Returns top-K most similar memories with cosin
 | ------------- | -------- | -------- | ----------------------------------------------------------------- |
 | `query`       | `str`    | yes      | Natural-language query (1–1 000 chars).                           |
 | `top_k`       | `int`    | no       | Number of results (default 5, max 50).                            |
-| `tag_filter`  | `str`    | no       | Substring-match a tag to pre-filter candidates before KNN search. |
+| `tag_filter`  | `str`    | no       | Restrict results to memories with a matching tag (case-insensitive substring). See [Limitations](#limitations). |
 
 **Returns:** `{ query, count, results: [{ id, content, created_at, tags, similarity }] }`
 
@@ -162,7 +154,7 @@ Replace the tag list on an existing memory.
 {
   "query": "what package manager should I use?"
 }
-// → returns memory id=42 with similarity 0.78
+// → returns memory id=42, ranked by cosine similarity
 ```
 
 ---
@@ -175,7 +167,7 @@ The memory system shines when the assistant has clear instructions about **when 
 
 ### Auto-injecting memories with a `UserPromptSubmit` hook
 
-In Claude Code, you can take this further with a `UserPromptSubmit` hook that runs `memory_query` automatically on every turn and injects the top results as context — so the model never has to remember to ask. A minimal sketch:
+In Claude Code, you can take this further with a `UserPromptSubmit` hook that runs a query automatically on every turn and injects the top results as context — so the model never has to remember to ask. This is **not** included in the repo; it's a pattern you'd add yourself. A sketch:
 
 ```python
 # ~/.claude/hooks/memory_inject.py
@@ -193,7 +185,7 @@ This pattern turns the memory from "tool the model can use" into "context the mo
 1. **Encoding.** On `memory_store`, the content is passed through `sentence-transformers` and L2-normalised into a 384-dim float vector.
 2. **Storage.** Metadata (id, content, created_at, tags) goes into the `memories` table; the embedding goes into a [`vec0`](https://github.com/asg017/sqlite-vec) virtual table, keyed by the same rowid.
 3. **Retrieval.** On `memory_query`, the query is encoded the same way and `sqlite-vec` returns the K nearest neighbours by L2 distance. For unit-normalised vectors, `cos_sim = 1 − d²/2`, which is reported as a clamped `[0, 1]` score — `1.0` is identical, `0.0` is orthogonal/opposite.
-4. **Tag filter.** When `tag_filter` is set, the server first selects rowids whose tag JSON contains the substring, then runs KNN on a wider pool (`top_k × 10`) and intersects in Python — avoiding `sqlite-vec` JOIN limitations while still respecting the filter.
+4. **Tag filter.** When `tag_filter` is set, the server collects the ids whose tag JSON matches the substring, runs KNN with `k = top_k × 10`, then intersects the two sets in Python and truncates to `top_k`. The widened pool is a workaround for `vec0`, which requires `k` as a `WHERE` predicate and so cannot be pre-filtered by an arbitrary `JOIN` condition.
 
 ---
 
@@ -211,6 +203,19 @@ CREATE TABLE memories (
 -- Vectors (rowid = memories.id)
 CREATE VIRTUAL TABLE memory_embeddings USING vec0(embedding float[384]);
 ```
+
+---
+
+## Limitations
+
+Worth knowing before you rely on this:
+
+- **Tag-filtered queries are best-effort.** Because the tag intersection happens *after* KNN (see [How it works](#how-it-works)), a tagged memory that doesn't rank in the global top `top_k × 10` by similarity won't be returned, even though it matches the tag. With a large database and a rare tag, use `memory_list(tag=...)` instead, which queries the metadata table directly and is exact.
+- **KNN is a linear scan.** `sqlite-vec` `vec0` compares the query against every stored vector; there is no ANN index. This is entirely fine for the thousands-of-memories scale this is built for, and query cost grows linearly beyond that. No benchmarks are published here — measure it on your own data if it matters.
+- **Tag matching is substring-based, not exact.** `LOWER(tags) LIKE '%x%'` is matched against the raw tags JSON, so the tag `ui` also matches `build` and `guide`. Choose distinctive tag names.
+- **Single-writer, single-process.** One SQLite connection is shared across threads (`check_same_thread=False`) behind a single lock. Fine for one MCP client over stdio; not a concurrent multi-client server.
+- **The embedding dimension is fixed at 384** to match the `vec0` table. Swapping `SEMANTIC_MEMORY_MODEL` for a model of a different width requires changing `EMBEDDING_DIM` and rebuilding the database — existing vectors are not migrated.
+- **No update-content tool.** You can replace tags (`memory_update_tags`) or delete, but editing a memory's text means deleting it and storing the new version, which re-encodes it and assigns a new id.
 
 ---
 
